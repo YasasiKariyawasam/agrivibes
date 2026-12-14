@@ -4,7 +4,12 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage
 
 from agrivibe.agents.orchestrator.memory import FarmerContext
-from agrivibe.core.guardrails import start_recording
+from agrivibe.core.guardrails import (
+    REFUSAL,
+    check_input_injection,
+    redact_pii,
+    start_recording,
+)
 from agrivibe.core.tracing import Observability, run_config
 from agrivibe.models.chat import ChatResponse
 from agrivibe.service.answering import current_turn
@@ -32,6 +37,7 @@ class ChatService:
         tracer: BaseCallbackHandler | None = None,
         observability: Observability | None = None,
         tags: list[str] | None = None,
+        guardrails: bool = True,
     ):
         """Initializes the service.
 
@@ -45,7 +51,7 @@ class ChatService:
         self.tracer = tracer
         self.observability = observability
         self.tags = tags or []
-
+        self.guardrails = guardrails
     async def chat(self, message: str, user_id: str, thread_id: str | None = None) -> ChatResponse:
         """Sends one message to the orchestrator and returns its reply.
 
@@ -57,28 +63,55 @@ class ChatService:
         Returns:
             The reply, the tools the orchestrator called for it, and the saved requirements
             and findings.
+        
         """
+        # Redact personal information before tracing and agent execution.
+        safe_message = redact_pii(message)
         thread_id = thread_id or str(uuid4())
         trace_id, tracer = None, self.tracer
         if self.observability is not None:
             trace_id, tracer = self.observability.new_trace()
         events = start_recording()  # guardrails and tool errors append here during the run
+        if self.guardrails and check_input_injection(safe_message):
+
+            if self.observability is not None and trace_id is not None:
+              self.observability.record_events(trace_id, events)
+
+            return ChatResponse(
+                message=safe_message,
+                user_id=user_id,
+                thread_id=thread_id,
+                answer=REFUSAL,
+                tools_called=[],
+                requirements=None,
+                findings={},
+                trace_id=trace_id,
+                guardrails=sorted({name for name, _ in events}),
+    )
         result = await self.orchestrator.ainvoke(
-            # The empty findings clear the last question's evidence (see merge_findings).
-            {"messages": [{"role": "user", "content": message}], "findings": {}},
-            run_config("chat", thread_id, tracer, user_id, self.tags),
-            context=FarmerContext(user_id=user_id),
+          {"messages": [{"role": "user", "content": safe_message}], "findings": {},"status": "answered",},
+          run_config("chat", thread_id, tracer, user_id, self.tags),
+          context=FarmerContext(user_id=user_id),
         )
+        # Process the result from the orchestrator.
         if self.observability is not None and trace_id is not None:
             self.observability.record_events(trace_id, events)
+
+             # Redact personal information from the final response.
+        safe_answer = redact_pii(result["messages"][-1].text)
+        safe_findings = redact_pii(result.get("findings") or {})
+        safe_requirements = redact_pii(result.get("requirements"))
+
         return ChatResponse(
-            message=message,
+            message=safe_message,
             user_id=user_id,
             thread_id=thread_id,
-            answer=result["messages"][-1].text,
+            answer=safe_answer,
+            status=result.get("status", "answered"),
             tools_called=tools_called(current_turn(result["messages"])),
-            requirements=result.get("requirements"),
-            findings=result.get("findings") or {},
+            requirements=safe_requirements,
+            findings=safe_findings,
             trace_id=trace_id,
             guardrails=sorted({name for name, _ in events}),
+           
         )

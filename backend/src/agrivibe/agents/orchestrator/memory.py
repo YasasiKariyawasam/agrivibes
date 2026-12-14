@@ -30,6 +30,12 @@ class Requirements(TypedDict):
     problem: str
     timeframe: str
 
+   
+QUESTION_REQUIREMENTS = {
+    "decision": ("field_id", "problem"),
+    "knowledge": (),
+ }
+
 
 class Finding(TypedDict):
     """One specialist's report: a summary to read, and the data it is based on."""
@@ -50,12 +56,22 @@ def merge_findings(current: dict[str, Finding], update: dict[str, Finding]) -> d
         return {}
     return current | update
 
+class ClarificationState(TypedDict):
+    original_question: str
+    field_id: str | None
+    problem: str | None
+    questions_asked: int
+    awaiting: str | None
+
 
 class AgriVibeState(AgentState):
     """The orchestrator's state: its messages, plus the shared workflow state."""
 
     requirements: NotRequired[Requirements]
     findings: Annotated[dict[str, Finding], merge_findings]
+
+    clarification: NotRequired[ClarificationState | None]
+    status: NotRequired[str]
 
 
 @dynamic_prompt

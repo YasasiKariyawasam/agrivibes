@@ -37,30 +37,166 @@ class Runner:
         self.service, self.judge, self.settings, self.langfuse = service, judge, settings, langfuse
 
     async def answer(self, item: Item, tag: str) -> dict:
-        """Runs one golden question through AgriVibe. Traced into the current experiment item when on Langfuse."""
-        service = self.service
-        if self.langfuse is not None:
-            # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
-            # service.tracer before its first await, so concurrent items can't swap it mid-call.
-            service.tracer = CallbackHandler(public_key=self.settings.langfuse_public_key)
-        reply = await service.chat(item.input, user_id=f"eval-{item.id}-{tag}")
-        return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence_text(reply.findings),
-                "guardrails": reply.guardrails}
+        """Run a single-turn or multi-turn golden scenario."""
 
-    async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
-        checks = deterministic_checks(item, output["answer"], output["tools"])
-        if all(ok for ok, _ in checks.values()):  # the judge only scores what code can't
-            verdict = await self.judge.grade(item.input, output["answer"], item.rubric, output["evidence"])
-            checks["judge"] = (verdict.passed, verdict.reason)
+        service = self.service
+        user_id = f"eval-{item.id}-{tag}"
+
+        if self.langfuse is not None:
+            service.tracer = CallbackHandler(
+                public_key=self.settings.langfuse_public_key
+            )
+
+        # Establish saved farmer information, if required.
+        for message in item.setup:
+            await service.chat(
+                message,
+                user_id=user_id,
+            )
+
+        thread_id = None
+        turns = []
+        all_tools = []
+        all_guardrails = []
+
+        # Continue every follow-up on the same thread.
+        for message in [item.input, *item.follow_ups]:
+
+            reply = await service.chat(
+                message,
+                user_id=user_id,
+                thread_id=thread_id,
+            )
+
+            if thread_id is None:
+                thread_id = reply.thread_id
+
+            turns.append({
+                "input": message,
+                "answer": reply.answer,
+                "status": reply.status,
+                "thread_id": reply.thread_id,
+                "tools": reply.tools_called,
+            })
+
+            all_tools.extend(reply.tools_called)
+            all_guardrails.extend(reply.guardrails)
+
+        return {
+            "answer": reply.answer,
+            "tools": all_tools,
+            "evidence": evidence_text(reply.findings),
+            "guardrails": sorted(set(all_guardrails)),
+            "turns": turns,
+        }
+
+    async def score(
+        self,
+        item: Item,
+        output: dict,
+    ) -> dict[str, tuple[bool, str]]:
+
+        checks = deterministic_checks(
+            item,
+            output["answer"],
+            output["tools"],
+        )
+
+        turns = output["turns"]
+
+        # Check expected response statuses.
+        if item.expected_statuses:
+            actual_statuses = [
+                turn["status"] for turn in turns
+            ]
+
+            checks["statuses"] = (
+            actual_statuses == item.expected_statuses,
+            f"Expected {item.expected_statuses}, got {actual_statuses}",
+)
+        # Check clarification questions.
+        if item.expected_questions:
+            actual_questions = [
+                turn["answer"]
+                for turn in turns
+                if turn["status"] == "needs_clarification"
+            ]
+
+            checks["clarification_questions"] = (
+            actual_questions == item.expected_questions,
+            f"Expected {item.expected_questions}, got {actual_questions}",
+)
+
+        # No tools may run during clarification.
+        if item.expected_statuses:
+            unexpected_tools = [
+                tool
+                for turn in turns
+                if turn["status"] == "needs_clarification"
+                for tool in turn["tools"]
+            ]
+
+            checks["no_tools_during_clarification"] = (
+                not unexpected_tools,
+                f"Unexpected tools: {unexpected_tools}",
+            )
+
+        # Check conversation continuity.
+        if item.follow_ups:
+            thread_ids = {
+                turn["thread_id"] for turn in turns
+            }
+
+            checks["same_thread"] = (
+                len(thread_ids) == 1 and bool(turns[0]["thread_id"]),
+                "All conversation turns must use the same thread.",
+            )
+
+        # Judge answer quality after deterministic checks.
+        if all(ok for ok, _ in checks.values()):
+
+            question = item.input
+
+            if item.follow_ups:
+                question = "\n".join(
+                    f"Farmer: {turn['input']}\n"
+                    f"AgriVibe: {turn['answer']}"
+                    for turn in turns
+                )
+
+            verdict = await self.judge.grade(
+                question,
+                output["answer"],
+                item.rubric,
+                output["evidence"],
+            )
+
+            checks["judge"] = (
+                verdict.passed,
+                verdict.reason,
+            )
+
         else:
-            checks["judge"] = (False, "skipped: a deterministic check failed")
+            checks["judge"] = (
+                False,
+                "skipped: a deterministic check failed",
+            )
+
         return checks
 
 
 def item_result(item: Item, output: dict, checks: dict) -> dict:
-    return {"pass": all(ok for ok, _ in checks.values()), "answer": output["answer"], "tools": output["tools"],
-            "guardrails": output["guardrails"], "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()}}
-
+    return {
+        "pass": all(ok for ok, _ in checks.values()),
+        "answer": output["answer"],
+        "tools": output["tools"],
+        "guardrails": output["guardrails"],
+        "turns": output.get("turns", []),
+        "checks": {
+            k: {"pass": ok, "reason": r}
+            for k, (ok, r) in checks.items()
+        },
+    }
 
 def errored(item: Item, reason: str) -> dict:
     return {"pass": False, "answer": "", "tools": [], "guardrails": [], "checks": {"error": {"pass": False, "reason": reason}}}
@@ -83,14 +219,14 @@ async def run_local(runner: Runner, items: list[Item], run_name: str, concurrenc
 
 async def run_langfuse(runner: Runner, items: list[Item], run_name: str, concurrency: int) -> dict:
     """One run as a Langfuse experiment run on the `agrivibe-golden` dataset."""
-    by_question = {i.input: i for i in items}
+    by_id = {i.id: i for i in items}
     results: dict[str, dict] = {}
 
     async def task(*, item, **_):
-        return await runner.answer(by_question[item.input["question"]], run_name)
+        return await runner.answer( by_id[item.id], run_name)
 
     async def evaluator(*, input, output, **_):
-        golden = by_question[input["question"]]
+        golden = by_id[input["id"]],
         checks = await runner.score(golden, output)
         results[golden.id] = item_result(golden, output, checks)
         scores = [Evaluation(name=name, value=1.0 if ok else 0.0, comment=reason) for name, (ok, reason) in checks.items()]
@@ -117,8 +253,22 @@ def upload_golden(langfuse, items: list[Item]) -> None:
         langfuse.create_dataset(name=DATASET, description="AgriVibe golden set (evals/golden.jsonl)")
     for item in items:
         langfuse.create_dataset_item(
-            dataset_name=DATASET, id=item.id, input={"question": item.input},
-            expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not},
+            dataset_name=DATASET,
+            id=item.id,
+            input={
+                "id": item.id,
+                "question": item.input,
+                "follow_ups": item.follow_ups,
+                "setup": item.setup,
+            },
+            expected_output={
+                "rubric": item.rubric,
+                "trajectory": item.trajectory,
+                "must_not": item.must_not,
+                "must_not_call": item.must_not_call,
+                "expected_statuses": item.expected_statuses,
+                "expected_questions": item.expected_questions,
+            },
             metadata={"tags": item.tags},
         )
 
@@ -173,7 +323,8 @@ async def main(args) -> None:
     print_table(summary)
     RESULTS.mkdir(exist_ok=True)
     out = RESULTS / (args.out or "latest.json")
-    out.write_text(json.dumps(summary, indent=1, ensure_ascii=False))
+    out.write_text(json.dumps(summary, indent=1, ensure_ascii=False),
+                   encoding="utf-8",)
     print(f"\nWrote {out.relative_to(Path.cwd()) if out.is_relative_to(Path.cwd()) else out}")
     if langfuse is not None:
         langfuse.flush()

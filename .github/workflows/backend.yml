@@ -81,7 +81,8 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PINECONE_API_KEY: unused
-        run: uv run python -m evals.run_evals --set smoke --runs 2 --no-langfuse --no-pinecone
+          LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S: "180"
+        run: uv run python -m evals.run_evals --set smoke --runs 2 --concurrency 2 --no-langfuse --no-pinecone
       - name: Gate
         if: steps.changed.outputs.agent == 'true'
         run: uv run python -m evals.gate

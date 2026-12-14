@@ -2,9 +2,33 @@ from langchain.tools import BaseTool, tool
 from langchain_core.documents import Document
 from langchain_core.vectorstores import VectorStore
 
+from agrivibe.core.guardrails import sanitize_untrusted_text
 from agrivibe.core.reranker import Reranker
 from agrivibe.db.vectorstore import Category, search_chunks
 
+
+def sanitize_passages(
+    docs: list[Document],
+) -> list[Document]:
+    """Sanitises retrieved documents while preserving citations."""
+
+    safe_docs = []
+
+    for doc in docs:
+        source = f"search_knowledge:{doc.id}"
+
+        safe_content = sanitize_untrusted_text(
+            text=doc.page_content,
+            source=source,
+        )
+
+        safe_doc = doc.model_copy(
+            update={"page_content": safe_content}
+        )
+
+        safe_docs.append(safe_doc)
+
+    return safe_docs
 
 def format_passages(docs: list[Document]) -> str:
     """Formats retrieved chunks as text for the model to read.
@@ -53,6 +77,7 @@ def make_search_tool(vector_store: VectorStore, k: int, reranker: Reranker | Non
         docs = [doc for doc, _score in search_chunks(vector_store, query, k, category, reranker)]
         # The model reads the text. The documents ride along as the artifact, in reranked
         # order, so the service can return the cited passages without searching again.
-        return format_passages(docs), docs
+        safe_docs = sanitize_passages(docs)
+        return format_passages(safe_docs), safe_docs
 
     return search_knowledge

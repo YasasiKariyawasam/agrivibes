@@ -14,7 +14,7 @@ from agrivibe.dependencies import get_chat_service
 from agrivibe.main import app
 from agrivibe.service.chatting import ChatService
 from tests.conftest import upload
-from tests.fakes import ScriptedChatModel, load_fake_fieldsat
+from tests.fakes import FakeQuestionClassifier, ScriptedChatModel, load_fake_fieldsat
 
 MINNERIYA = "SL-PADDY-MINNERIYA"
 REQUIREMENTS = {"field_id": MINNERIYA, "crop": "paddy", "problem": "is the field stressed", "timeframe": "now"}
@@ -27,7 +27,7 @@ def calls(*tool_calls):
     )
 
 
-def use_orchestrator(vector_store, settings=None, moderate=None, **replies):
+def use_orchestrator(vector_store, settings=None, moderate=None, classifications=None, **replies):
     """Builds the real agents, each with a scripted model, and puts them behind POST /chat.
 
     Pass `settings` to add the guardrails those settings ask for (Lesson 3), and `moderate`
@@ -40,6 +40,12 @@ def use_orchestrator(vector_store, settings=None, moderate=None, **replies):
     models = {name: ScriptedChatModel(replies=list(replies.get(name, []))) for name in names}
     fieldsat = asyncio.run(load_fake_fieldsat())
     specialist_guards = specialist_guardrails(settings) if settings else []
+    classifier = FakeQuestionClassifier(
+        classifications
+        if classifications is not None
+        else [{"question_type": "knowledge"} for _ in range(20)]
+    )
+    
     agent = build_orchestrator(
         models["orchestrator"],
         fieldsat,
@@ -48,6 +54,7 @@ def use_orchestrator(vector_store, settings=None, moderate=None, **replies):
         build_fieldoracle_agent(models["knowledge"], vector_store),
         build_advisory_agent(models["advisory"], advisory_guardrails(settings) if settings else []),
         checkpointer=InMemorySaver(),
+        classifier=classifier,
         store=InMemoryStore(),
         guardrails=orchestrator_guardrails(settings, moderate) if settings else [],
     )
@@ -235,8 +242,15 @@ def test_a_decision_ends_with_the_advisory_agent(client, vector_store):
     passage = next(iter(vector_store.store))
     _, models = use_orchestrator(
         vector_store,
+        classifications=[
+            {
+                "question_type": "decision",
+                "field_id": MINNERIYA,
+                "problem": "leaf blast",
+            }
+        ],
         orchestrator=[
-            calls(("save_requirements", {**REQUIREMENTS, "problem": "spray fungicide", "timeframe": "this week"})),
+            calls(("save_requirements", {**REQUIREMENTS, "problem": "leaf blast", "timeframe": "this week"})),
             calls(("ask_farm_context_agent", {"task": "NDVI trend over 14 days"}),
                   ("ask_weather_agent", {"task": "Rain last week and next 48 hours"}),
                   ("ask_knowledge_agent", {"question": "When should paddy be sprayed?"})),
@@ -253,7 +267,7 @@ def test_a_decision_ends_with_the_advisory_agent(client, vector_store):
         advisory=[AIMessage(content=f"Wait. Heavy rain is expected (weather) and spray washes off [{passage}].")],
     )
 
-    body = chat(client, "Should I spray my Minneriya field this week?")
+    body = chat(client, "Should I spray my Minneriya field for leaf blast this week?")
 
     assert body["tools_called"][-1] == "ask_advisory_agent"
     # return_direct: the Advisory Agent's answer is the reply, with no extra orchestrator turn.

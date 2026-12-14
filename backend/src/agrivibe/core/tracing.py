@@ -11,7 +11,7 @@ from langfuse.api import NotFoundError
 from langfuse.langchain import CallbackHandler
 
 from agrivibe.config import Settings
-from agrivibe.core.guardrails import redact_phones
+from agrivibe.core.guardrails import redact_pii
 
 
 def create_langfuse(settings: Settings) -> Langfuse | None:
@@ -30,7 +30,7 @@ def create_langfuse(settings: Settings) -> Langfuse | None:
         secret_key=settings.langfuse_secret_key.get_secret_value(),
         base_url=settings.langfuse_base_url,
         environment=settings.langfuse_environment,
-        mask=lambda *, data, **_: redact_phones(data),
+        mask=lambda *, data, **_: redact_pii(data),
     )
 
 
@@ -75,14 +75,14 @@ class Observability:
         for name, detail in events:
             if name in counts:
                 self.client.create_score(
-                    trace_id=trace_id, name="guardrail", value=name, data_type="CATEGORICAL", comment=detail
+                    trace_id=trace_id, name="guardrail", value=name, data_type="CATEGORICAL", comment=redact_pii(detail),
                 )
 
     def feedback(self, trace_id: str, positive: bool, comment: str | None = None) -> None:
         """Stores a farmer's 👍/👎 on a trace as the `user_feedback` score."""
         self.client.create_score(
             trace_id=trace_id, name="user_feedback", value=1.0 if positive else 0.0, data_type="BOOLEAN",
-            comment=comment,
+            comment=redact_pii(comment),
         )
 
     def trace_url(self, trace_id: str) -> str | None:

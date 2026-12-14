@@ -9,6 +9,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.vectorstores import InMemoryVectorStore
 from pydantic import Field
 
+from agrivibe.agents.orchestrator.clarification import QuestionDetails
 from agrivibe.core.mcp import FieldSat, load_fieldsat
 
 
@@ -50,6 +51,22 @@ class ScriptedChatModel(BaseChatModel):
         self.calls += 1
         return ChatResult(generations=[ChatGeneration(message=reply)])
 
+class FakeQuestionClassifier:
+    """Returns predefined question details without consuming model replies."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = 0
+
+    async def ainvoke(self, messages, **kwargs):
+        if self.calls >= len(self.replies):
+            raise AssertionError(
+                "No scripted classification reply available."
+            )
+
+        reply = self.replies[self.calls]
+        self.calls += 1
+        return QuestionDetails.model_validate(reply)
 
 class FakeReranker:
     """Stands in for the cross-encoder. A chunk scores one point per query word it contains."""

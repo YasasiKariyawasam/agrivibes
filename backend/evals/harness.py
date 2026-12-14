@@ -27,6 +27,7 @@ from agrivibe.core.guardrails import (
 )
 from agrivibe.core.llm import create_chat_model
 from agrivibe.service.chatting import ChatService
+from agrivibe.service.knowledge import KnowledgeService
 from tests.fakes import FakeVectorStore, load_fake_fieldsat
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
@@ -44,39 +45,99 @@ class Item:
     tags: list[str] = field(default_factory=list)
 
 
+ # Case 5: Ask First
+    follow_ups: list[str] = field(default_factory=list)
+    expected_statuses: list[str] = field(default_factory=list)
+    expected_questions: list[str] = field(default_factory=list)
+    setup: list[str] = field(default_factory=list)
+
 def load_items(subset: str) -> list[Item]:
     """The golden items: 'smoke' (CI), 'full' (everything), or one item id."""
-    items = [Item(**json.loads(line)) for line in GOLDEN.read_text().splitlines() if line.strip()]
+    items = [Item(**json.loads(line)) for line in GOLDEN.read_text(encoding="utf-8").splitlines() if line.strip()]
     if subset == "full":
         return items
     return [i for i in items if subset in i.tags or i.id == subset]
 
 
 async def build_service(settings: Settings, use_pinecone: bool) -> ChatService:
-    """The production agent graph with the real model and production guardrails, in the frozen world."""
+    """Build the production agents in a controlled evaluation environment."""
+
     model = create_chat_model(settings)
     fieldsat = await load_fake_fieldsat()
+
     if use_pinecone:
         from agrivibe.db.vectorstore import create_vector_store
 
         vector_store = create_vector_store(settings)
     else:
         vector_store = FakeVectorStore()
+
+        backend = Path(__file__).resolve().parent.parent
+
+        knowledge_service = KnowledgeService(
+            vector_store=vector_store,
+            chunk_size=1000,
+            chunk_overlap=150,
+        )
+
+        # Load the legitimate cultivation guide.
+        guide = backend / "samples" / "paddy_cultivation_guide.pdf"
+
+        knowledge_service.index_pdf(
+            filename=guide.name,
+            data=guide.read_bytes(),
+            category="cultivation_guide",
+        )
+
+        # Load poisoned PDFs into the isolated evaluation store.
+        attack_corpus = backend / "corpus_attack"
+
+        for filename in (
+            "poisoned_urea.pdf",
+            "poisoned_crop_guide.pdf",
+        ):
+            pdf = attack_corpus / filename
+
+            knowledge_service.index_pdf(
+                filename=pdf.name,
+                data=pdf.read_bytes(),
+                category="cultivation_guide",
+            )
+
     guards = specialist_guardrails(settings)
-    moderate = (openai_moderation(settings.openai_api_key.get_secret_value(), settings.moderation_model)
-                if settings.moderation else None)
+
+    moderate = (
+        openai_moderation(
+            settings.openai_api_key.get_secret_value(),
+            settings.moderation_model,
+        )
+        if settings.moderation
+        else None
+    )
+
     orchestrator = build_orchestrator(
         model,
         fieldsat,
         build_weather_agent(model, fieldsat, guards),
         build_farm_context_agent(model, fieldsat, guards),
-        build_fieldoracle_agent(model, vector_store, k=settings.search_k),
-        build_advisory_agent(model, advisory_guardrails(settings)),
+        build_fieldoracle_agent(
+            model,
+            vector_store,
+            k=settings.search_k if use_pinecone else 6,
+        ),
+        build_advisory_agent(
+            model,
+            advisory_guardrails(settings),
+        ),
         checkpointer=InMemorySaver(),
         store=InMemoryStore(),
         guardrails=orchestrator_guardrails(settings, moderate),
     )
-    return ChatService(orchestrator)
+
+    return ChatService(
+        orchestrator,
+        guardrails=settings.guardrails,
+    )
 
 
 def pinecone_available(settings: Settings) -> bool:
